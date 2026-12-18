@@ -1,0 +1,34 @@
+name: phase
+description: one time-boxed ninja phase; ALWAYS saves the ccache (so the next phase / next run resumes) and prunes older copies
+inputs:
+  label:   { description: "phase label, e.g. compile-p1", required: true }
+  targets: { description: "targets file relative to workspace, or - for the default node target", default: "-" }
+  minutes: { description: "time budget for this phase", required: true }
+  prefix:  { description: "ccache cache key prefix, e.g. ccache-arm-s3", required: true }
+  token:   { description: "token for pruning old caches", default: "${{ github.token }}" }
+outputs:
+  status:
+    description: complete | failed | timeout
+    value: ${{ steps.b.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - name: "ninja phase ${{ inputs.label }} (budget ${{ inputs.minutes }} min)"
+      id: b
+      shell: bash
+      run: scripts/30-build.sh "${{ inputs.label }}" "${{ inputs.targets }}" "${{ inputs.minutes }}"
+    - name: save ccache (even after failure or timeout)
+      if: always() && hashFiles('ccachedir/**') != ''
+      uses: actions/cache/save@v4
+      with:
+        path: ccachedir
+        key: ${{ inputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.label }}
+    - name: prune older ccache copies (keep newest 2; repo cache quota is 10 GB)
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        gh cache list --key "${{ inputs.prefix }}-" --sort created_at --order desc --limit 100 --json id,key 2>/dev/null \
+          | python3 -c "import sys,json; [print(c['id']) for c in json.load(sys.stdin)[2:]]" \
+          | while read -r id; do echo "deleting old cache $id"; gh cache delete "$id" || true; done || true

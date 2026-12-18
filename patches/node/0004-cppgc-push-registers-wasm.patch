@@ -1,0 +1,23 @@
+--- a/deps/v8/src/heap/base/asm/arm/push_registers_asm.cc
++++ b/deps/v8/src/heap/base/asm/arm/push_registers_asm.cc
+@@ -2,6 +2,15 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#if defined(__wasm__)
++// wasm32 host (V8 runs its ARM simulator): there are no machine registers to spill. NOTE: wasm locals are not
++// addressable, so conservative stack scanning cannot see references held only in locals; do not rely on it.
++namespace heap { namespace base { class Stack; } }
++extern "C" void PushAllRegistersAndIterateStack(heap::base::Stack* stack, void* argument,
++                                                void (*callback)(heap::base::Stack*, void*, const void*)) {
++  callback(stack, argument, __builtin_frame_address(0));
++}
++#else
+ // Push all callee-saved registers to get them on the stack for conservative
+ // stack scanning.
+ //
+@@ -43,3 +52,4 @@
+     ".Lfunc_end0-PushAllRegistersAndIterateStack\n"
+ #endif  // !defined(__APPLE__)
+     );
++#endif  // __wasm__

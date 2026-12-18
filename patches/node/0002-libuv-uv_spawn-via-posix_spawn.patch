@@ -1,0 +1,122 @@
+--- a/deps/uv/src/unix/process.c
++++ b/deps/uv/src/unix/process.c
+@@ -35,6 +35,11 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ 
++#if defined(__wasm__)
++# include <spawn.h>
++# include <paths.h>
++#endif
++
+ #if defined(__APPLE__)
+ # include <spawn.h>
+ # include <paths.h>
+@@ -417,7 +422,7 @@
+ }
+ 
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__wasm__)
+ typedef struct uv__posix_spawn_fncs_tag {
+   struct {
+     int (*addchdir_np)(const posix_spawn_file_actions_t *, const char *);
+@@ -430,13 +435,29 @@
+ static int posix_spawn_can_use_setsid;
+ 
+ 
++#if defined(__wasm__)
++static int uv__wasm_addchdir_np(const posix_spawn_file_actions_t* a, const char* dir) {
++  return posix_spawn_file_actions_addchdir_np((posix_spawn_file_actions_t*) a, dir);
++}
++#endif
++
++
+ static void uv__spawn_init_posix_spawn_fncs(void) {
+   /* Try to locate all non-portable functions at runtime */
++#if defined(__wasm__)
++  posix_spawn_fncs.file_actions.addchdir_np = uv__wasm_addchdir_np;
++#else
+   posix_spawn_fncs.file_actions.addchdir_np =
+     dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
++#endif
+ }
+ 
+ 
++#if defined(__wasm__)
++static void uv__spawn_init_can_use_setsid(void) {
++  posix_spawn_can_use_setsid = 1;  /* musl implements POSIX_SPAWN_SETSID */
++}
++#else
+ static void uv__spawn_init_can_use_setsid(void) {
+   int which[] = {CTL_KERN, KERN_OSRELEASE};
+   unsigned major;
+@@ -455,6 +476,7 @@
+ 
+   posix_spawn_can_use_setsid = (major >= 19);  /* macOS Catalina */
+ }
++#endif
+ 
+ 
+ static void uv__spawn_init_posix_spawn(void) {
+@@ -500,9 +522,10 @@
+    *    spawn-sigmask in attributes
+    * 4) POSIX_SPAWN_SETSID: Make the process a new session leader if a detached
+    *    session was requested. */
+-  flags = POSIX_SPAWN_CLOEXEC_DEFAULT |
+-          POSIX_SPAWN_SETSIGDEF |
+-          POSIX_SPAWN_SETSIGMASK;
++  flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
++#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
++  flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
++#endif
+   if (options->flags & UV_PROCESS_DETACHED) {
+     /* If running on a version of macOS where this flag is not supported,
+      * revert back to the fork/exec flow. Otherwise posix_spawn will
+@@ -619,7 +642,12 @@
+     }
+ 
+     if (fd == use_fd)
++#if defined(__wasm__)
++        /* musl: dup2(fd, fd) in the spawn child clears FD_CLOEXEC */
++        err = posix_spawn_file_actions_adddup2(actions, fd, fd);
++#else
+         err = posix_spawn_file_actions_addinherit_np(actions, fd);
++#endif
+     else
+         err = posix_spawn_file_actions_adddup2(actions, use_fd, fd);
+     assert(err != ENOSYS);
+@@ -816,6 +844,16 @@
+ }
+ #endif
+ 
++#if defined(__wasm__)
++static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
++                                         int stdio_count,
++                                         int (*pipes)[2],
++                                         int error_fd,
++                                         pid_t* pid) {
++  (void) options; (void) stdio_count; (void) pipes; (void) error_fd; (void) pid;
++  return UV_ENOSYS;  /* no fork() on wasm32 NOMMU; posix_spawn path is used */
++}
++#else
+ static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
+                                          int stdio_count,
+                                          int (*pipes)[2],
+@@ -856,6 +894,7 @@
+   /* Fork succeeded, in the parent process */
+   return 0;
+ }
++#endif
+ 
+ static int uv__spawn_and_init_child(
+     uv_loop_t* loop,
+@@ -869,7 +908,7 @@
+   int exec_errorno;
+   ssize_t r;
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__wasm__)
+   uv_once(&posix_spawn_init_once, uv__spawn_init_posix_spawn);
+ 
+   /* Special child process spawn case for macOS Big Sur (11.0) onwards

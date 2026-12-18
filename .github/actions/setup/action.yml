@@ -1,0 +1,71 @@
+name: setup
+description: toolchain packages, pinned versions, ccache config, kit (artifact), patched node source (cache + fetch fallback)
+inputs:
+  kit:      { description: "download the kit artifact", default: "true" }
+  node-src: { description: "provide the patched node-src tree", default: "true" }
+runs:
+  using: composite
+  steps:
+    - name: free disk space (hosted runners are tight; node+objects need ~15 GB)
+      shell: bash
+      run: |
+        df -h / | tail -1
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+        df -h / | tail -1
+    - name: load pinned versions + export build environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        grep -E '^[A-Z_0-9]+=' VERSIONS.env | sed -E 's/[[:space:]]+#.*$//' >> "$GITHUB_ENV"
+        {
+          echo "NW=$GITHUB_WORKSPACE"
+          echo "KIT=$GITHUB_WORKSPACE/kit"
+          echo "SRC=$GITHUB_WORKSPACE/node-src"
+          echo "SYSROOT=$GITHUB_WORKSPACE/kit/sysroot"
+          echo "DEPS=$GITHUB_WORKSPACE/kit/deps"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/kit/lib"
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/ccachedir"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          echo "CCACHE_NOHASHDIR=1"
+          echo "CCACHE_COMPRESS=1"
+          echo "CCACHE_MAXSIZE=4G"
+          echo "CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime,time_macros,pch_defines"
+          echo "CCACHE_COMPILERCHECK=%compiler% --version"
+        } >> "$GITHUB_ENV"
+        echo "$GITHUB_WORKSPACE/kit/bin" >> "$GITHUB_PATH"
+        mkdir -p logs ccachedir
+    - name: apt packages (compilers, 32-bit host toolchain, ccache)
+      shell: bash
+      run: |
+        set -euo pipefail
+        scripts/retry.sh 4 20 sudo apt-get update -qq
+        scripts/retry.sh 4 20 sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19 llvm-19 libclang-rt-19-dev-wasm32 \
+          gcc-multilib g++-multilib ninja-build ccache zstd xxd file cpio python3 make perl
+    - name: download kit
+      if: inputs.kit == 'true'
+      uses: actions/download-artifact@v4
+      with: { name: kit, path: . }
+    - name: unpack kit
+      if: inputs.kit == 'true'
+      shell: bash
+      run: tar --zstd -xf kit.tar.zst && rm kit.tar.zst && ls kit | head -30 && test -f kit/sysroot/lib/libsoftmmap.a
+    - name: node-src cache
+      if: inputs.node-src == 'true'
+      id: srccache
+      uses: actions/cache/restore@v4
+      with:
+        path: node-src
+        key: node-src-${{ hashFiles('VERSIONS.env', 'patches/node/**') }}
+    - name: fetch + patch node (no-op when the cache restored a patched tree)
+      if: inputs.node-src == 'true'
+      shell: bash
+      run: scripts/10-fetch-node.sh
+    - name: save node-src cache
+      if: inputs.node-src == 'true' && steps.srccache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: node-src
+        key: node-src-${{ hashFiles('VERSIONS.env', 'patches/node/**') }}
+    - name: environment report
+      shell: bash
+      run: source scripts/lib.sh && env_dump

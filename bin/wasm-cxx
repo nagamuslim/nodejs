@@ -1,0 +1,12 @@
+#!/bin/bash
+# Target-side C++ compiler for node's gyp. Node targets "arm" (V8 then runs its ARM simulator), so gyp passes ARM-only
+# codegen flags that the wasm32 compile cannot accept: strip them. Compiles go through ccache; links go straight to wasmc++.
+a=(); compile=0
+for x in "$@"; do case "$x" in
+  -mfpu=*|-mno-thumb|-mthumb|-marm|-mfloat-abi=*|-march=armv*|-mtune=*|-mcpu=*) ;;
+  -c|-S|-E) compile=1; a+=("$x");;
+  *) a+=("$x");; esac; done
+: "${KIT:?KIT must point at the patched distro kit}"
+export PATH="$KIT/bin:$PATH"
+if [ "$compile" = 1 ] && [ -z "${NW_NO_CCACHE:-}" ] && command -v ccache >/dev/null; then exec ccache wasmc++ "${a[@]}"; fi
+exec wasmc++ "${a[@]}"

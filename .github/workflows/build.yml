@@ -1,0 +1,368 @@
+name: nodejs-wasm
+run-name: "nodejs-wasm gen${{ inputs.generation || 0 }} | ${{ inputs.archs || 'arm' }} x ${{ inputs.shards || 8 }} shards"
+
+# Job graph (each arrow = `needs`):
+#
+#   plan -> kit -+-> preflight(arch) -> gen(arch) -> compile(arch x shard) -> link(arch) -+-> guest-test -> report -> (auto-resume)
+#                +-> fallback-quickjs  (PLAN C, independent of V8) ----------------------+
+#
+# Resumability: every ninja phase is time-boxed; the ccache is saved to the GitHub cache after EVERY phase (also on failure /
+# timeout) and restored with restore-keys prefixes, so a later phase / a later run continues where the previous one stopped.
+# A run that ends with a timed-out stage re-dispatches itself (auto_resume) up to max_generations times.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:          { description: "compile shards per arch (hosted runner = 4 vCPU, 8 shards = 8 jobs in parallel)", default: "8" }
+      archs:           { description: "comma list. arm = primary. riscv32 = experimental probe (V8 marks it deprecated)", default: "arm" }
+      riscv_full:      { description: "let experimental arches continue past preflight", type: boolean, default: false }
+      budget_min:      { description: "total ninja minutes per job across the 3 phases (6 h hard limit; 270 leaves ~1 h margin)", default: "270" }
+      skip_gate:       { description: "do not stop the graph when preflight fails (collect more errors per run)", type: boolean, default: false }
+      force_link:      { description: "run link even if a compile shard failed (shows link-time errors)", type: boolean, default: false }
+      run_fallback:    { description: "build the QuickJS fallback (PLAN C)", type: boolean, default: true }
+      auto_resume:     { description: "re-dispatch this workflow when a stage ran out of time", type: boolean, default: true }
+      generation:      { description: "resume counter (set by the auto-resume, leave 0)", default: "0" }
+      max_generations: { description: "stop auto-resuming after this many generations", default: "6" }
+
+permissions:
+  contents: read
+  actions: write   # cache pruning (gh cache delete) and the auto-resume dispatch
+
+concurrency:
+  group: nodejs-wasm
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # --------------------------------------------------------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      arches:  ${{ steps.p.outputs.arches }}
+      compile: ${{ steps.p.outputs.compile }}
+      linkset: ${{ steps.p.outputs.linkset }}
+      p1: ${{ steps.b.outputs.p1 }}
+      p2: ${{ steps.b.outputs.p2 }}
+      p3: ${{ steps.b.outputs.p3 }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        env:
+          SHARDS: ${{ inputs.shards }}
+          ARCHS: ${{ inputs.archs }}
+          RISCV_FULL: ${{ inputs.riscv_full }}
+        run: python3 scripts/plan.py
+      - id: b
+        env:
+          B: ${{ inputs.budget_min || '270' }}
+        run: |
+          p1=$(( B * 40 / 100 )); p2=$(( B * 35 / 100 )); p3=$(( B - p1 - p2 ))
+          { echo "p1=$p1"; echo "p2=$p2"; echo "p3=$p3"; } >> "$GITHUB_OUTPUT"
+          echo "phase budgets (minutes): $p1 / $p2 / $p3  (total $B)"
+
+  # --------------------------------------------------------------------------------------------------------------------
+  kit:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: kit cache
+        id: kc
+        uses: actions/cache/restore@v4
+        with:
+          path: kit.tar.zst
+          key: kit-${{ hashFiles('VERSIONS.env', 'patches/distro/**', 'scripts/00-kit.sh', 'scripts/lib.sh') }}
+      - name: build the toolchain kit (distro + softmmap patch + apk-tools + sysroot + libcxx)
+        if: steps.kc.outputs.cache-hit != 'true'
+        run: scripts/00-kit.sh 2>&1 | tee logs-kit.txt
+      - name: save kit cache
+        if: steps.kc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: kit.tar.zst
+          key: kit-${{ hashFiles('VERSIONS.env', 'patches/distro/**', 'scripts/00-kit.sh', 'scripts/lib.sh') }}
+      - uses: actions/upload-artifact@v4
+        with: { name: kit, path: kit.tar.zst, retention-days: 3, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs-kit, path: logs-kit.txt, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  # PLAN C: a JS engine that is wasm-native (no simulator). Cheap, independent, and tells us the toolchain + guest still work.
+  fallback-quickjs:
+    needs: kit
+    if: ${{ inputs.run_fallback != false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with: { node-src: "false" }
+      - run: scripts/60-quickjs.sh 2>&1 | tee logs/quickjs.log
+      - uses: actions/upload-artifact@v4
+        with: { name: qjs-wasm, path: out-qjs/qjs.wasm, retention-days: 14 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs-quickjs, path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  # Fail-fast gate: configure + ~30 representative objects (the ones that needed patches). ~10-20 minutes.
+  preflight:
+    needs: [plan, kit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.experimental || inputs.skip_gate == true }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.arches) }}
+    name: preflight ${{ matrix.arch }}
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - name: configure
+        run: scripts/20-configure.sh 2>&1 | tee logs/configure.log
+      - name: resolve preflight targets
+        run: scripts/35-preflight.sh 2>&1 | tee logs/preflight-resolve.log
+      - name: restore ccache from earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ccachedir
+          key: ccache-${{ matrix.arch }}-pre-restore-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-pre-
+            ccache-${{ matrix.arch }}-
+      - id: ph
+        uses: ./.github/actions/phase
+        with: { label: pre-p1, targets: logs/preflight-targets.txt, minutes: "60", prefix: "ccache-${{ matrix.arch }}-pre" }
+      - name: result
+        run: scripts/38-final.sh preflight-${{ matrix.arch }} pre
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "logs-preflight-${{ matrix.arch }}", path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  # Torque host tools + generated headers (every shard needs them; warming the ccache once avoids doing it 8 times).
+  gen:
+    needs: [plan, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.linkset) }}
+    name: gen ${{ matrix.arch }}
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: scripts/20-configure.sh 2>&1 | tee logs/configure.log
+      - uses: actions/cache/restore@v4
+        with:
+          path: ccachedir
+          key: ccache-${{ matrix.arch }}-gen-restore-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-gen-
+            ccache-${{ matrix.arch }}-pre-
+            ccache-${{ matrix.arch }}-
+      - name: generator targets
+        run: printf '%s\n' torque run_torque bytecode_builtins_list_generator torque_generated_definitions torque_generated_initializers > logs/gen-targets.txt
+      - uses: ./.github/actions/phase
+        with: { label: gen-p1, targets: logs/gen-targets.txt, minutes: "90", prefix: "ccache-${{ matrix.arch }}-gen" }
+      - run: scripts/38-final.sh gen-${{ matrix.arch }} gen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "ccache-${{ matrix.arch }}-gen", path: ccachedir, retention-days: 1, include-hidden-files: true, compression-level: 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "logs-gen-${{ matrix.arch }}", path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  compile:
+    needs: [plan, gen]
+    if: ${{ !cancelled() && needs.gen.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.compile) }}
+    name: compile ${{ matrix.arch }} #${{ matrix.shard }}/${{ matrix.nshards }}
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: scripts/20-configure.sh 2>&1 | tee logs/configure.log
+      - name: ccache from earlier runs (this shard first, then any shard of this arch)
+        uses: actions/cache/restore@v4
+        with:
+          path: ccachedir
+          key: ccache-${{ matrix.arch }}-s${{ matrix.shard }}-restore-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-s${{ matrix.shard }}-
+            ccache-${{ matrix.arch }}-gen-
+            ccache-${{ matrix.arch }}-
+      - name: ccache warmed by this run's gen job
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: "ccache-${{ matrix.arch }}-gen", path: ccachedir }
+      - name: this shard's objects
+        run: |
+          python3 scripts/shard.py node-src/out/Release ${{ matrix.shard }} ${{ matrix.nshards }} > logs/targets.txt
+          wc -l logs/targets.txt; head -5 logs/targets.txt
+      - id: p1
+        uses: ./.github/actions/phase
+        with: { label: compile-p1, targets: logs/targets.txt, minutes: "${{ needs.plan.outputs.p1 }}", prefix: "ccache-${{ matrix.arch }}-s${{ matrix.shard }}" }
+      - id: p2
+        if: ${{ !cancelled() && steps.p1.outputs.status == 'timeout' }}
+        uses: ./.github/actions/phase
+        with: { label: compile-p2, targets: logs/targets.txt, minutes: "${{ needs.plan.outputs.p2 }}", prefix: "ccache-${{ matrix.arch }}-s${{ matrix.shard }}" }
+      - id: p3
+        if: ${{ !cancelled() && steps.p2.outputs.status == 'timeout' }}
+        uses: ./.github/actions/phase
+        with: { label: compile-p3, targets: logs/targets.txt, minutes: "${{ needs.plan.outputs.p3 }}", prefix: "ccache-${{ matrix.arch }}-s${{ matrix.shard }}" }
+      - name: result
+        if: always()
+        run: scripts/38-final.sh compile-${{ matrix.arch }}-s${{ matrix.shard }} compile
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "ccache-${{ matrix.arch }}-s${{ matrix.shard }}", path: ccachedir, retention-days: 1, include-hidden-files: true, compression-level: 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "logs-compile-${{ matrix.arch }}-s${{ matrix.shard }}", path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  link:
+    needs: [plan, compile]
+    if: ${{ !cancelled() && (needs.compile.result == 'success' || inputs.force_link == true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.linkset) }}
+    name: link ${{ matrix.arch }}
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: scripts/20-configure.sh 2>&1 | tee logs/configure.log
+      - name: ccache from earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ccachedir
+          key: ccache-${{ matrix.arch }}-link-restore-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.arch }}-link-
+            ccache-${{ matrix.arch }}-
+      - name: ccache of every compile shard + gen of this run
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { pattern: "ccache-${{ matrix.arch }}-*", merge-multiple: true, path: ccachedir }
+      - id: p1
+        uses: ./.github/actions/phase
+        with: { label: link-p1, targets: "-", minutes: "${{ needs.plan.outputs.p1 }}", prefix: "ccache-${{ matrix.arch }}-link" }
+      - id: p2
+        if: ${{ !cancelled() && steps.p1.outputs.status == 'timeout' }}
+        uses: ./.github/actions/phase
+        with: { label: link-p2, targets: "-", minutes: "${{ needs.plan.outputs.p2 }}", prefix: "ccache-${{ matrix.arch }}-link" }
+      - id: p3
+        if: ${{ !cancelled() && steps.p2.outputs.status == 'timeout' }}
+        uses: ./.github/actions/phase
+        with: { label: link-p3, targets: "-", minutes: "${{ needs.plan.outputs.p3 }}", prefix: "ccache-${{ matrix.arch }}-link" }
+      - name: inspect the result
+        if: always()
+        run: |
+          f=node-src/out/Release/node
+          if [ -f "$f" ]; then ls -l "$f"; file "$f" || true; head -c 8 "$f" | xxd; mkdir -p dist; cp "$f" dist/node; else echo "no node binary produced"; fi
+      - run: scripts/38-final.sh link-${{ matrix.arch }} link
+        if: always()
+      - uses: actions/upload-artifact@v4
+        with: { name: "node-${{ matrix.arch }}", path: dist/node, retention-days: 14, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "logs-link-${{ matrix.arch }}", path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  guest-test:
+    needs: [link, fallback-quickjs]
+    if: ${{ !cancelled() && (needs.link.result == 'success' || needs.fallback-quickjs.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - run: scripts/install-thorium.sh
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: node-arm, path: artifact-node }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: qjs-wasm, path: artifact-qjs }
+      - name: tests in the real wasm guest
+        run: |
+          [ -f artifact-node/node ] && export NODE_BIN=$PWD/artifact-node/node
+          [ -f artifact-qjs/qjs.wasm ] && export QJS_BIN=$PWD/artifact-qjs/qjs.wasm
+          scripts/50-guest-test.sh 2>&1 | tee logs/guest-test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs-guest-test, path: logs, retention-days: 14, if-no-files-found: ignore }
+
+  # --------------------------------------------------------------------------------------------------------------------
+  report:
+    needs: [plan, kit, fallback-quickjs, preflight, gen, compile, link, guest-test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { pattern: "logs-*", path: all-logs }
+      - name: FAILURE DIGEST  (copy this block back)
+        run: |
+          {
+            echo "## nodejs-wasm digest (generation ${{ inputs.generation || 0 }})"
+            echo "| job | result |"; echo "|---|---|"
+            echo "| kit | ${{ needs.kit.result }} |"; echo "| fallback-quickjs | ${{ needs.fallback-quickjs.result }} |"
+            echo "| preflight | ${{ needs.preflight.result }} |"; echo "| gen | ${{ needs.gen.result }} |"
+            echo "| compile | ${{ needs.compile.result }} |"; echo "| link | ${{ needs.link.result }} |"; echo "| guest-test | ${{ needs.guest-test.result }} |"
+            echo; echo "### stage states (complete / failed / timeout)"
+            for f in $(find all-logs -name 'final-*.txt' | sort); do echo "- $(basename "$f" .txt): $(cat "$f")"; done
+            echo; echo "### guest tests"; cat all-logs/logs-guest-test/guest/summary.txt 2>/dev/null || echo "(none)"
+            echo; echo "### ninja errors"
+            mapfile -t logs < <(find all-logs -name 'ninja-*.log' | sort)
+            if [ "${#logs[@]}" -gt 0 ]; then python3 scripts/summarize.py "${logs[@]}"; else echo "(no ninja logs)"; fi
+            echo; echo "### configure / kit problems"
+            for f in $(find all-logs -name 'configure*.log' -o -name 'logs-kit.txt' | sort); do echo "-- $f"; grep -nE "error|Error|ERROR|failed|FAILED" "$f" | head -8; done
+          } | tee digest.md >> "$GITHUB_STEP_SUMMARY"
+          cat digest.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: digest, path: digest.md, retention-days: 30 }
+      - name: auto-resume if a stage ran out of time
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEN: ${{ inputs.generation || 0 }}
+          MAX: ${{ inputs.max_generations || 6 }}
+          AUTO: ${{ inputs.auto_resume }}
+        run: |
+          n=$(grep -rl '^timeout$' all-logs --include='final-*.txt' 2>/dev/null | wc -l)
+          echo "stages that timed out: $n  generation $GEN / $MAX  auto_resume=$AUTO"
+          if [ "$n" -gt 0 ] && [ "$AUTO" != "false" ] && [ "$GEN" -lt "$MAX" ]; then
+            gh workflow run build.yml --ref "$GITHUB_REF_NAME" \
+              -f generation="$((GEN+1))" -f max_generations="$MAX" \
+              -f shards="${{ inputs.shards || 8 }}" -f archs="${{ inputs.archs || 'arm' }}" \
+              -f riscv_full="${{ inputs.riscv_full || false }}" -f budget_min="${{ inputs.budget_min || 270 }}" \
+              -f skip_gate="${{ inputs.skip_gate || false }}" -f force_link="${{ inputs.force_link || false }}" \
+              -f run_fallback="${{ inputs.run_fallback != false }}" -f auto_resume=true
+            echo "re-dispatched generation $((GEN+1))" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

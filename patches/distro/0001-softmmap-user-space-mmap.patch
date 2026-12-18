@@ -1,0 +1,452 @@
+diff --git a/bin/wasmcc b/bin/wasmcc
+index c7ab234..904cb44 100755
+--- a/bin/wasmcc
++++ b/bin/wasmcc
+@@ -26,4 +26,4 @@ for a in "$@"; do case "$a" in -c|-S|-E|-M|-MM) compile=1;; -r) partial=1;; esac
+ args=(); for a in "$@"; do case "$a" in -static|-static-libgcc|-Wl,--start-group|-Wl,--end-group|-Wl,--import-memory|-Wl,--shared-memory|-Wl,--export-table|-Wl,--table-base=*|-Wl,--max-memory=*|-Wl,-z,stack-size=*|-Wl,--as-needed|-Wl,-rpath,*|-Wl,--version-script=*|-Wl,-O1|-Wl,--fatal-warnings|-Wl,-z,*|-Wl,--no-undefined|-Wl,--warn-common|-pthread) ;; *) args+=("$a");; esac; done
+ if [ $compile = 1 ]; then exec /usr/bin/clang-19 "${BASE[@]}" "${args[@]}"
+ elif [ $partial = 1 ]; then exec /usr/bin/clang-19 "${BASE[@]}" -nostdlib "${args[@]}"
+-else exec /usr/bin/clang-19 "${BASE[@]}" -nostdlib "${LDF[@]}" "$SYS/lib/crt1.o" "${args[@]}" "$SYS/lib/libc.a" "$RT"; fi
++else exec /usr/bin/clang-19 "${BASE[@]}" -nostdlib "${LDF[@]}" "$SYS/lib/crt1.o" "${args[@]}" $([ -f "$SYS/lib/libsoftmmap.a" ] && echo "$SYS/lib/libsoftmmap.a") "$SYS/lib/libc.a" "$RT"; fi
+diff --git a/rebuild-sysroot.sh b/rebuild-sysroot.sh
+index 9f97c8d..30a98e4 100755
+--- a/rebuild-sysroot.sh
++++ b/rebuild-sysroot.sh
+@@ -7,4 +7,7 @@ patch -p1 -s < $KIT/patches/0001-stdio-write-skip-empty-iov.patch; patch -p1 -s
+ printf 'ARCH=wasm32\nprefix=%s/sysroot\nsyslibdir=%s/sysroot\nCFLAGS=-Os\n' $W $W > config.mak; make -j2 >/dev/null; make install-libs install-headers >/dev/null; cd ..
+ apt-get install -y -qq rsync flex bison bc >/dev/null
+ git init -q linux && cd linux && git remote add origin https://github.com/tombl/linux && git fetch -q --depth 1 origin d1911fddcb0169823f16089daf4bb6a904515f36 && git checkout -q FETCH_HEAD
+-make ARCH=wasm HOSTCC=gcc headers_install INSTALL_HDR_PATH=$W/khdr >/dev/null; cp -rn $W/khdr/include/* $W/sysroot/include/; echo "new sysroot at $W/sysroot  (copy over $KIT/sysroot)"
++make ARCH=wasm HOSTCC=gcc headers_install INSTALL_HDR_PATH=$W/khdr >/dev/null; cp -rn $W/khdr/include/* $W/sysroot/include/; # softmmap: user-space mmap (this musl compiles mmap out; the kernel has no memory syscalls)
++cp "$KIT/softmmap/include/sys/mman.h" $W/sysroot/include/sys/mman.h
++/usr/bin/clang-19 --target=wasm32 -O2 -matomics -mbulk-memory --sysroot=$W/sysroot -nostdinc -idirafter $W/sysroot/include -idirafter /usr/lib/llvm-19/lib/clang/19/include -D__linux__=1 -c "$KIT/softmmap/softmmap.c" -o $W/softmmap.o && llvm-ar-19 rcs $W/sysroot/lib/libsoftmmap.a $W/softmmap.o
++echo "new sysroot at $W/sysroot  (copy over $KIT/sysroot)"
+diff --git a/softmmap/README.md b/softmmap/README.md
+new file mode 100644
+index 0000000..98392ab
+--- /dev/null
++++ b/softmmap/README.md
+@@ -0,0 +1,38 @@
++# softmmap: user-space mmap for wasm32-linux (tombl/linux style kernels)
++
++## Why
++Your kernel has no memory syscalls: arch/wasm/include/uapi/asm/unistd.h defines __ARCH_WANT_NO_MEMORY_SYSCALLS (no mmap/munmap/mremap/brk),
++and tombl/musl compiles mmap out of <sys/mman.h> (#ifndef __wasm__). softmmap is the native-code analogue of your mmap.py: memory comes from
++malloc'd arenas managed by a page-granular range allocator; file maps are COPIES.
++
++## What you get (all in softmmap.c, ~150 lines, no deps except libc + pthreads)
++mmap, mmap64, munmap, mprotect, madvise, posix_madvise, msync, mremap, mlock/munlock/mlockall/munlockall (no-ops), mincore (ENOSYS)
++* anonymous maps: zero-filled, page (4096) aligned. Recycled memory is zeroed again (lazily: PROT_NONE ranges are zeroed on first mprotect to RW).
++* PROT_NONE reservations; MAP_FIXED commit/decommit INSIDE memory this library already owns (a 64 MiB reservation then MAP_FIXED 1 MiB works).
++* partial munmap (middle/head/tail) -> V8/allocator "over-allocate then trim for alignment" works.
++* file maps: private and shared. Content is pread() into memory (zero beyond EOF). MAP_SHARED+PROT_WRITE are written back on msync() and munmap().
++* mremap: grows in place when the next pages are free, else MREMAP_MAYMOVE copies.
++Tested: test/test_softmmap.c, 25/25 passed in a real guest (headless Thorium + your kernel, 1 CPU).
++
++## Limits you must know
++* PROT_* is NOT enforced (no MMU). PROT_NONE guard pages do not fault. PROT_EXEC means nothing.
++* File maps are copies: not coherent with other processes or with write()s made after the map, until msync/munmap.
++* MAP_FIXED to an address this library does not own -> ENOMEM. Hints are honoured only if free and page aligned.
++* Reserved ranges are REAL memory taken from malloc (4 MiB minimum arena). Do not reserve gigabytes: the wasm memory max (WASM_MAX_MEMORY / --max-memory) bounds everything.
++  Whether the host commits untouched pages lazily is host-dependent and NOT measured here.
++* One global mutex; fine for allocators, not tuned for heavy contention. Per-fork/vfork semantics are not modelled (maps live in the process's own heap).
++* Unmapped memory goes back to this library's free list, never back to malloc/the host (wasm memory cannot shrink anyway).
++
++## Integrate
++### A) lowland-port-kit (already done): sysroot/include/sys/mman.h + sysroot/lib/libsoftmmap.a, and bin/wasmcc links it automatically before libc.a.
++### B) your own toolchain/sysroot
++1. header: replace the guard in <sysroot>/include/sys/mman.h:   sed -i 's/^#ifndef __wasm__/#if 1/' include/sys/mman.h   (or copy include/sys/mman.h from here)
++2. build:   <your-wasm-clang> -O2 -c softmmap.c -o softmmap.o && llvm-ar rcs libsoftmmap.a softmmap.o   (needs -matomics -mbulk-memory like the rest of your objects)
++3. link:    put libsoftmmap.a BEFORE libc.a:  ... main.o -lsoftmmap -lc   (static archive: it is only pulled in if something references mmap)
++   or simply add softmmap.c to the program's sources.
++### C) official Nix sysroot (tombl/distro): add softmmap.c as a package that installs lib/libsoftmmap.a, patch sysroot-base's mman.h guard. NOT tried with Nix.
++### D) per project
++* autoconf: after the header exists, configure's HAVE_MMAP / HAVE_SYS_MMAN_H checks start succeeding. Make sure LIBS includes -lsoftmmap if your link line puts libc.a first.
++* CPython: you could stop forcing py_cv_module_mmap=n/a and drop the pure-Python shim. NOT tried: CPython's mmap module assumes real shared mappings (the copy semantics above apply).
++* V8/Node: this covers V8's page allocator pattern (see test "300 x 256KiB pages aligned by trimming"); everything else in the Node port is still open.
++* Test it before trusting it: build test/test_softmmap.c with your wrapper and run it in your guest; expect "SUMMARY 25/25".
+diff --git a/softmmap/include/sys/mman.h b/softmmap/include/sys/mman.h
+new file mode 100644
+index 0000000..477540c
+--- /dev/null
++++ b/softmmap/include/sys/mman.h
+@@ -0,0 +1,156 @@
++#ifndef	_SYS_MMAN_H
++#define	_SYS_MMAN_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <features.h>
++
++#define __NEED_mode_t
++#define __NEED_size_t
++#define __NEED_off_t
++
++#if defined(_GNU_SOURCE)
++#define __NEED_ssize_t
++#endif
++
++#include <bits/alltypes.h>
++
++#define MAP_FAILED ((void *) -1)
++
++#if 1 /* lowland-port-kit: softmmap provides these */
++#define MAP_SHARED     0x01
++#define MAP_PRIVATE    0x02
++#define MAP_SHARED_VALIDATE 0x03
++#define MAP_TYPE       0x0f
++#define MAP_FIXED      0x10
++#define MAP_ANON       0x20
++#define MAP_ANONYMOUS  MAP_ANON
++#define MAP_NORESERVE  0x4000
++#define MAP_GROWSDOWN  0x0100
++#define MAP_DENYWRITE  0x0800
++#define MAP_EXECUTABLE 0x1000
++#define MAP_LOCKED     0x2000
++#define MAP_POPULATE   0x8000
++#define MAP_NONBLOCK   0x10000
++#define MAP_STACK      0x20000
++#define MAP_HUGETLB    0x40000
++#define MAP_SYNC       0x80000
++#define MAP_FIXED_NOREPLACE 0x100000
++#define MAP_FILE       0
++
++#define MAP_HUGE_SHIFT 26
++#define MAP_HUGE_MASK  0x3f
++#define MAP_HUGE_16KB  (14 << 26)
++#define MAP_HUGE_64KB  (16 << 26)
++#define MAP_HUGE_512KB (19 << 26)
++#define MAP_HUGE_1MB   (20 << 26)
++#define MAP_HUGE_2MB   (21 << 26)
++#define MAP_HUGE_8MB   (23 << 26)
++#define MAP_HUGE_16MB  (24 << 26)
++#define MAP_HUGE_32MB  (25 << 26)
++#define MAP_HUGE_256MB (28 << 26)
++#define MAP_HUGE_512MB (29 << 26)
++#define MAP_HUGE_1GB   (30 << 26)
++#define MAP_HUGE_2GB   (31 << 26)
++#define MAP_HUGE_16GB  (34U << 26)
++
++#define PROT_NONE      0
++#define PROT_READ      1
++#define PROT_WRITE     2
++#define PROT_EXEC      4
++#define PROT_GROWSDOWN 0x01000000
++#define PROT_GROWSUP   0x02000000
++
++#define MS_ASYNC       1
++#define MS_INVALIDATE  2
++#define MS_SYNC        4
++
++#define MCL_CURRENT    1
++#define MCL_FUTURE     2
++#define MCL_ONFAULT    4
++
++#define POSIX_MADV_NORMAL     0
++#define POSIX_MADV_RANDOM     1
++#define POSIX_MADV_SEQUENTIAL 2
++#define POSIX_MADV_WILLNEED   3
++#define POSIX_MADV_DONTNEED   4
++
++#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
++#define MADV_NORMAL      0
++#define MADV_RANDOM      1
++#define MADV_SEQUENTIAL  2
++#define MADV_WILLNEED    3
++#define MADV_DONTNEED    4
++#define MADV_FREE        8
++#define MADV_REMOVE      9
++#define MADV_DONTFORK    10
++#define MADV_DOFORK      11
++#define MADV_MERGEABLE   12
++#define MADV_UNMERGEABLE 13
++#define MADV_HUGEPAGE    14
++#define MADV_NOHUGEPAGE  15
++#define MADV_DONTDUMP    16
++#define MADV_DODUMP      17
++#define MADV_WIPEONFORK  18
++#define MADV_KEEPONFORK  19
++#define MADV_COLD        20
++#define MADV_PAGEOUT     21
++#define MADV_HWPOISON    100
++#define MADV_SOFT_OFFLINE 101
++#endif
++
++#ifdef _GNU_SOURCE
++#define MREMAP_MAYMOVE 1
++#define MREMAP_FIXED 2
++#define MREMAP_DONTUNMAP 4
++
++#define MLOCK_ONFAULT 0x01
++
++#define MFD_CLOEXEC 0x0001U
++#define MFD_ALLOW_SEALING 0x0002U
++#define MFD_HUGETLB 0x0004U
++#endif
++
++#include <bits/mman.h>
++
++
++void *mmap (void *, size_t, int, int, int, off_t);
++int munmap (void *, size_t);
++
++int mprotect (void *, size_t, int);
++int msync (void *, size_t, int);
++
++int posix_madvise (void *, size_t, int);
++
++int mlock (const void *, size_t);
++int munlock (const void *, size_t);
++int mlockall (int);
++int munlockall (void);
++
++#ifdef _GNU_SOURCE
++void *mremap (void *, size_t, size_t, int, ...);
++int remap_file_pages (void *, size_t, int, size_t, int);
++int memfd_create (const char *, unsigned);
++int mlock2 (const void *, size_t, unsigned);
++#endif
++
++#if defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
++int madvise (void *, size_t, int);
++int mincore (void *, size_t, unsigned char *);
++#endif
++
++#if defined(_LARGEFILE64_SOURCE)
++#define mmap64 mmap
++#define off64_t off_t
++#endif
++
++#endif
++
++int shm_open (const char *, int, mode_t);
++int shm_unlink (const char *);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/softmmap/softmmap.c b/softmmap/softmmap.c
+new file mode 100644
+index 0000000..7b481f2
+--- /dev/null
++++ b/softmmap/softmmap.c
+@@ -0,0 +1,137 @@
++/* softmmap: user-space mmap emulation for wasm32-linux.
++ * The wasm kernel has NO mmap/munmap/mremap/brk (arch/wasm uapi unistd.h: __ARCH_WANT_NO_MEMORY_SYSCALLS), so this lives in libc-land,
++ * the native analogue of mmap.py: memory comes from malloc'd arenas, file maps are COPIES (MAP_SHARED+PROT_WRITE written back on
++ * msync/munmap, so NOT coherent with other processes in between), PROT_* is not enforced (no MMU), PROT_EXEC is meaningless.
++ * Supports the patterns allocators use: PROT_NONE reservations, MAP_FIXED commit/decommit inside them, partial munmap (alignment trimming). */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#define PG 4096UL
++#define UP(x) (((x) + PG - 1) & ~(PG - 1))
++typedef struct rng { uintptr_t a; size_t n; struct rng *next; } rng;      /* sorted, coalesced page ranges */
++typedef struct fmap { uintptr_t a; size_t n; int fd; off_t off; struct fmap *next; } fmap;
++static pthread_mutex_t L = PTHREAD_MUTEX_INITIALIZER;
++static rng *arng, *freel, *dirty; static fmap *fmaps;   /* arng: all arena memory; freel: not handed out; dirty: content may be non-zero */
++static rng *nr(uintptr_t a, size_t n) { rng *r = malloc(sizeof *r); if (r) { r->a = a; r->n = n; r->next = 0; } return r; }
++static int ins(rng **h, uintptr_t a, size_t n) {
++  rng **pp = h; while (*pp && (*pp)->a + (*pp)->n < a) pp = &(*pp)->next;
++  rng *c = *pp;
++  if (c && c->a <= a + n) {
++    uintptr_t lo = c->a < a ? c->a : a, hi = c->a + c->n > a + n ? c->a + c->n : a + n; c->a = lo; c->n = hi - lo;
++    while (c->next && c->next->a <= c->a + c->n) { rng *d = c->next; uintptr_t e = d->a + d->n; if (e > c->a + c->n) c->n = e - c->a; c->next = d->next; free(d); }
++    return 0;
++  }
++  rng *r = nr(a, n); if (!r) return -1; r->next = c; *pp = r; return 0;
++}
++static int cut(rng **h, uintptr_t a, size_t n) {
++  uintptr_t e = a + n; rng **pp = h;
++  while (*pp) {
++    rng *c = *pp; uintptr_t ce = c->a + c->n;
++    if (ce <= a) { pp = &c->next; continue; }
++    if (c->a >= e) break;
++    if (c->a < a && ce > e) { rng *t = nr(e, ce - e); if (!t) return -1; t->next = c->next; c->n = a - c->a; c->next = t; break; }
++    if (c->a < a) { c->n = a - c->a; pp = &c->next; continue; }
++    if (ce > e) { c->n = ce - e; c->a = e; break; }
++    *pp = c->next; free(c);
++  }
++  return 0;
++}
++static int has(rng *h, uintptr_t a, size_t n) { for (; h; h = h->next) if (h->a <= a && a + n <= h->a + h->n) return 1; return 0; }
++static void zero_dirty(uintptr_t a, size_t n) {
++  uintptr_t e = a + n;
++  for (rng *c = dirty; c; c = c->next) { uintptr_t lo = c->a > a ? c->a : a, hi = c->a + c->n < e ? c->a + c->n : e; if (lo < hi) memset((void *)lo, 0, hi - lo); }
++  cut(&dirty, a, n);
++}
++static int grow(size_t need) {
++  size_t n = need < (4UL << 20) ? (4UL << 20) : UP(need); void *p = aligned_alloc(PG, n);
++  if (!p && n > UP(need)) { n = UP(need); p = aligned_alloc(PG, n); }
++  if (!p) return -1;
++  if (ins(&arng, (uintptr_t)p, n) || ins(&freel, (uintptr_t)p, n) || ins(&dirty, (uintptr_t)p, n)) return -1;
++  return 0;
++}
++static uintptr_t take(size_t n, uintptr_t hint) {
++  if (hint && !(hint & (PG - 1))) for (rng *c = freel; c; c = c->next) if (c->a <= hint && hint + n <= c->a + c->n) { cut(&freel, hint, n); return hint; }
++  for (rng *c = freel; c; c = c->next) if (c->n >= n) { uintptr_t a = c->a; cut(&freel, a, n); return a; }
++  return 0;
++}
++static void flush_maps(uintptr_t a, size_t n) {   /* write shared-writable file maps back */
++  uintptr_t e = a + n;
++  for (fmap *m = fmaps; m; m = m->next) { uintptr_t lo = m->a > a ? m->a : a, hi = m->a + m->n < e ? m->a + m->n : e; if (lo < hi) { size_t k = hi - lo, d = 0; while (d < k) { ssize_t w = pwrite(m->fd, (char *)lo + d, k - d, m->off + (lo - m->a) + d); if (w <= 0) break; d += w; } } }
++}
++static void drop_maps(uintptr_t a, size_t n) {    /* forget file maps in [a,a+n) (after flushing) */
++  uintptr_t e = a + n; fmap **pp = &fmaps;
++  while (*pp) {
++    fmap *m = *pp; uintptr_t me = m->a + m->n;
++    if (me <= a || m->a >= e) { pp = &m->next; continue; }
++    if (m->a >= a && me <= e) { *pp = m->next; close(m->fd); free(m); continue; }
++    if (m->a < a && me > e) { fmap *t = malloc(sizeof *t); if (t) { t->a = e; t->n = me - e; t->fd = dup(m->fd); t->off = m->off + (e - m->a); t->next = m->next; m->next = t; } m->n = a - m->a; pp = &m->next; continue; }
++    if (m->a < a) { m->n = a - m->a; pp = &m->next; continue; }
++    m->off += e - m->a; m->n = me - e; m->a = e; pp = &m->next;
++  }
++}
++void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
++  if (!len || (off & (PG - 1))) { errno = EINVAL; return MAP_FAILED; }
++  size_t n = UP(len); if (n < len) { errno = ENOMEM; return MAP_FAILED; }
++  int anon = flags & MAP_ANONYMOUS; if (!(flags & (MAP_SHARED | MAP_PRIVATE))) { errno = EINVAL; return MAP_FAILED; }
++  if (!anon && fd < 0) { errno = EBADF; return MAP_FAILED; }
++  pthread_mutex_lock(&L); uintptr_t a;
++  if (flags & MAP_FIXED) {
++    a = (uintptr_t)addr;
++    if ((a & (PG - 1)) || !has(arng, a, n)) { pthread_mutex_unlock(&L); errno = ENOMEM; return MAP_FAILED; }
++    flush_maps(a, n); drop_maps(a, n); cut(&freel, a, n);
++    if (prot == PROT_NONE && anon) ins(&dirty, a, n); else { memset((void *)a, 0, n); cut(&dirty, a, n); }
++  } else {
++    a = take(n, (uintptr_t)addr); if (!a && grow(n) == 0) a = take(n, 0);
++    if (!a) { pthread_mutex_unlock(&L); errno = ENOMEM; return MAP_FAILED; }
++    if (!(prot == PROT_NONE && anon)) zero_dirty(a, n);
++  }
++  if (!anon) {
++    size_t d = 0; while (d < len) { ssize_t r = pread(fd, (char *)a + d, len - d, off + d); if (r <= 0) break; d += r; }
++    if ((flags & MAP_SHARED) && (prot & PROT_WRITE)) { fmap *m = malloc(sizeof *m); int nfd = dup(fd); if (m && nfd >= 0) { m->a = a; m->n = len; m->fd = nfd; m->off = off; m->next = fmaps; fmaps = m; } else { free(m); if (nfd >= 0) close(nfd); } }
++  }
++  pthread_mutex_unlock(&L); return (void *)a;
++}
++int munmap(void *addr, size_t len) {
++  uintptr_t a = (uintptr_t)addr; if ((a & (PG - 1)) || !len) { errno = EINVAL; return -1; } size_t n = UP(len);
++  pthread_mutex_lock(&L);
++  if (!has(arng, a, n)) { pthread_mutex_unlock(&L); errno = EINVAL; return -1; }
++  flush_maps(a, n); drop_maps(a, n); ins(&freel, a, n); ins(&dirty, a, n);
++  pthread_mutex_unlock(&L); return 0;
++}
++int mprotect(void *addr, size_t len, int prot) {
++  uintptr_t a = (uintptr_t)addr; if (a & (PG - 1)) { errno = EINVAL; return -1; } size_t n = UP(len);
++  pthread_mutex_lock(&L);
++  if (!has(arng, a, n)) { pthread_mutex_unlock(&L); errno = ENOMEM; return -1; }
++  if (prot & (PROT_READ | PROT_WRITE)) zero_dirty(a, n);   /* first real use of a reserved (PROT_NONE) range: it must read as zeros */
++  pthread_mutex_unlock(&L); return 0;
++}
++int madvise(void *addr, size_t len, int adv) {
++  uintptr_t a = (uintptr_t)addr; if (a & (PG - 1)) { errno = EINVAL; return -1; } size_t n = UP(len);
++  pthread_mutex_lock(&L);
++  if (!has(arng, a, n)) { pthread_mutex_unlock(&L); errno = ENOMEM; return -1; }
++  if (adv == MADV_DONTNEED || adv == MADV_FREE) { int shared = 0; for (fmap *m = fmaps; m; m = m->next) if (m->a < a + n && a < m->a + m->n) shared = 1; if (!shared) memset((void *)a, 0, n); }
++  pthread_mutex_unlock(&L); return 0;
++}
++int posix_madvise(void *a, size_t l, int adv) { return madvise(a, l, adv) ? errno : 0; }
++int msync(void *addr, size_t len, int flags) { (void)flags; pthread_mutex_lock(&L); flush_maps((uintptr_t)addr, UP(len)); pthread_mutex_unlock(&L); return 0; }
++void *mremap(void *old, size_t olen, size_t nlen, int flags, ...) {
++  uintptr_t a = (uintptr_t)old; if ((a & (PG - 1)) || !nlen) { errno = EINVAL; return MAP_FAILED; } size_t o = UP(olen), n = UP(nlen);
++  if (n <= o) { if (n < o) munmap((char *)old + n, o - n); return old; }
++  pthread_mutex_lock(&L);
++  if (has(freel, a + o, n - o)) { cut(&freel, a + o, n - o); zero_dirty(a + o, n - o); pthread_mutex_unlock(&L); return old; }
++  pthread_mutex_unlock(&L);
++  if (!(flags & MREMAP_MAYMOVE)) { errno = ENOMEM; return MAP_FAILED; }
++  void *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (p == MAP_FAILED) return p;
++  memcpy(p, old, olen < nlen ? olen : nlen); munmap(old, o); return p;
++}
++int mlock(const void *a, size_t l) { (void)a; (void)l; return 0; }
++int munlock(const void *a, size_t l) { (void)a; (void)l; return 0; }
++int mlockall(int f) { (void)f; return 0; }
++int munlockall(void) { return 0; }
++int mincore(void *a, size_t l, unsigned char *v) { (void)a; (void)l; (void)v; errno = ENOSYS; return -1; }
++void *mmap64(void *a, size_t l, int p, int f, int fd, off_t o) { return mmap(a, l, p, f, fd, o); }
+diff --git a/softmmap/test/test_softmmap.c b/softmmap/test/test_softmmap.c
+new file mode 100644
+index 0000000..13b352f
+--- /dev/null
++++ b/softmmap/test/test_softmmap.c
+@@ -0,0 +1,74 @@
++#define _GNU_SOURCE
++#include <sys/mman.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++static int N, OK;
++#define CK(name, cond) do { N++; int _c = !!(cond); OK += _c; printf("%s %s\n", _c ? "PASS" : "FAIL", name); fflush(stdout); } while (0)
++#define RW (PROT_READ | PROT_WRITE)
++#define AN (MAP_PRIVATE | MAP_ANONYMOUS)
++static int allzero(const char *p, size_t n) { for (size_t i = 0; i < n; i++) if (p[i]) return 0; return 1; }
++static void *aligned(size_t size, size_t align) {   /* V8's trick: over-allocate, then trim head and tail with partial munmap */
++  size_t req = size + align; char *p = mmap(0, req, RW, AN, -1, 0); if (p == MAP_FAILED) return MAP_FAILED;
++  uintptr_t a = ((uintptr_t)p + align - 1) & ~(uintptr_t)(align - 1);
++  if (a > (uintptr_t)p) munmap(p, a - (uintptr_t)p);
++  if ((uintptr_t)p + req > a + size) munmap((void *)(a + size), (uintptr_t)p + req - (a + size));
++  return (void *)a;
++}
++int main(void) {
++  char *p = mmap(0, 1 << 20, RW, AN, -1, 0);
++  CK("anon rw 1MiB", p != MAP_FAILED && ((uintptr_t)p & 4095) == 0);
++  CK("anon is zero-filled", allzero(p, 1 << 20));
++  memset(p, 0xAA, 1 << 20);
++  CK("mprotect NONE/RW keeps data", mprotect(p, 4096, PROT_NONE) == 0 && mprotect(p, 4096, RW) == 0 && (unsigned char)p[100] == 0xAA);
++  CK("partial munmap middle 8K", munmap(p + 8192, 8192) == 0);
++  CK("rest still intact", (unsigned char)p[4000] == 0xAA && (unsigned char)p[20000] == 0xAA);
++  CK("munmap rest", munmap(p, 8192) == 0 && munmap(p + 16384, (1 << 20) - 16384) == 0);
++  char *q = mmap(0, 1 << 20, RW, AN, -1, 0);
++  CK("recycled memory is zero again", q != MAP_FAILED && allzero(q, 1 << 20));
++  CK("madvise DONTNEED zeroes", (memset(q, 9, 8192), madvise(q, 8192, MADV_DONTNEED) == 0 && allzero(q, 8192)));
++  munmap(q, 1 << 20);
++  char *r = mmap(0, 64 << 20, PROT_NONE, AN | MAP_NORESERVE, -1, 0);
++  CK("reserve 64MiB PROT_NONE", r != MAP_FAILED);
++  char *c = mmap(r + (1 << 20), 1 << 20, RW, AN | MAP_FIXED, -1, 0);
++  CK("MAP_FIXED commit inside reservation", c == r + (1 << 20) && allzero(c, 1 << 20));
++  memset(c, 5, 4096);
++  CK("mprotect RW on reserved part is zero", mprotect(r + (8 << 20), 1 << 20, RW) == 0 && allzero(r + (8 << 20), 1 << 20));
++  CK("MAP_FIXED PROT_NONE decommit then RW is zero", mmap(c, 1 << 20, PROT_NONE, AN | MAP_FIXED, -1, 0) == c && mprotect(c, 1 << 20, RW) == 0 && allzero(c, 4096));
++  CK("MAP_FIXED outside arenas fails", mmap((void *)0x10000, 4096, RW, AN | MAP_FIXED, -1, 0) == MAP_FAILED && errno == ENOMEM);
++  CK("munmap reservation", munmap(r, 64 << 20) == 0);
++  void *pg[300]; int ok = 1;
++  for (int i = 0; i < 300; i++) { pg[i] = aligned(256 << 10, 256 << 10); if (pg[i] == MAP_FAILED || ((uintptr_t)pg[i] & ((256 << 10) - 1))) ok = 0; else memset(pg[i], i & 255, 256 << 10); }
++  CK("300 x 256KiB pages aligned by trimming", ok);
++  for (int i = 0; i < 300 && ok; i++) if (((unsigned char *)pg[i])[12345] != (i & 255)) ok = 0;
++  CK("page contents distinct (no overlap)", ok);
++  for (int i = 0; i < 300; i += 2) munmap(pg[i], 256 << 10);
++  void *again = aligned(256 << 10, 256 << 10);
++  CK("reuse after frees + survivors intact", again != MAP_FAILED && ((unsigned char *)pg[1])[777] == 1 && ((unsigned char *)pg[299])[5] == (299 & 255));
++  srand(7); void *rp[200]; size_t rs[200]; int bad = 0;
++  for (int i = 0; i < 200; i++) { rs[i] = 4096 * (1 + rand() % 64); rp[i] = mmap(0, rs[i], RW, AN, -1, 0); if (rp[i] == MAP_FAILED) { bad = 1; break; } memset(rp[i], i, rs[i]); }
++  for (int i = 0; i < 200 && !bad; i++) if (((unsigned char *)rp[i])[rs[i] - 1] != (unsigned char)i) bad = 1;
++  CK("200 random-size maps, contents intact", !bad);
++  for (int i = 0; i < 200; i++) if (rp[i] != MAP_FAILED) munmap(rp[i], rs[i]);
++  int fd = open("/tmp/mmf.bin", O_RDWR | O_CREAT | O_TRUNC, 0600); char blk[5000]; for (int i = 0; i < 5000; i++) blk[i] = 'a' + i % 26; write(fd, blk, 5000);
++  char *f = mmap(0, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
++  CK("file private map reads content, zero past EOF", f != MAP_FAILED && f[0] == 'a' && f[4999] == blk[4999] && f[5000] == 0 && f[8191] == 0);
++  munmap(f, 8192);
++  char *s = mmap(0, 5000, RW, MAP_SHARED, fd, 0);
++  CK("file shared map", s != MAP_FAILED && s[10] == blk[10]);
++  memcpy(s + 100, "SOFTMMAP", 8); msync(s, 5000, MS_SYNC);
++  char chk[8]; pread(fd, chk, 8, 100);
++  CK("msync writes back to file", memcmp(chk, "SOFTMMAP", 8) == 0);
++  memcpy(s + 200, "ONUNMAP!", 8); munmap(s, 5000); pread(fd, chk, 8, 200);
++  CK("munmap writes back to file", memcmp(chk, "ONUNMAP!", 8) == 0);
++  char *g = mmap(0, 4096, RW, AN, -1, 0); memset(g, 3, 4096);
++  char *g2 = mremap(g, 4096, 1 << 20, MREMAP_MAYMOVE);
++  CK("mremap grows and keeps data", g2 != MAP_FAILED && g2[4095] == 3 && allzero(g2 + 4096, (1 << 20) - 4096));
++  CK("mmap len 0 -> EINVAL", mmap(0, 0, RW, AN, -1, 0) == MAP_FAILED && errno == EINVAL);
++  CK("huge mmap -> ENOMEM", mmap(0, (size_t)3 << 30, RW, AN, -1, 0) == MAP_FAILED && errno == ENOMEM);
++  printf("SUMMARY %d/%d\n", OK, N); return OK == N ? 0 : 1;
++}
