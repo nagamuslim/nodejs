@@ -55,6 +55,11 @@ Raw logs: artifacts `logs-*` (full `ninja -v` logs, `.ninja_log`, configure logs
 - `60-quickjs.sh` + `50-guest-test.sh` against the real guest (QuickJS bench passes; the replacement selenium helper works with the kit's `wasm_test.py`).
 - `actionlint` (with shellcheck) is clean on the workflow and actions.
 
+## Found by the first CI runs (fixed)
+- `kit` died with `E: Could not open lock file /var/lib/dpkg/lock-frontend (13: Permission denied)`: the distro's `rebuild-sysroot.sh` runs `apt-get` itself and the runner user is not root. `00-kit.sh` now replaces that line with a tool check. (My sandbox runs as root, which hid it; the kit script and the whole preflight chain are now tested as an unprivileged sudo user.)
+- `force_link=true` made `link` run after a failed `kit` and fail on "Artifact not found: kit". `link` now also requires `kit` to have succeeded.
+- The digest's "kit problems" section did not match "Permission denied"; it now shows error lines plus the last lines of each log.
+
 ## NOT verified (the CI run is the experiment)
 - Anything that needs the whole graph on GitHub: cache restore/save semantics, artifact merging, matrix output wiring, `gh cache list/delete` flags (best-effort, `|| true`), the auto-resume dispatch.
 - The full build: ~3900 cold steps. Measured single-core pace was ~4-8 s per V8 step (so ~4-8 core-hours); with 8 shards x 4 vCPU I would *guess* 15-45 min per shard if it scales, but host `mksnapshot`, compiling the multi-MB `embedded.cc`/`snapshot.cc`, and the final wasm link are unmeasured.

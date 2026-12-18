@@ -241,8 +241,9 @@ jobs:
 
   # --------------------------------------------------------------------------------------------------------------------
   link:
-    needs: [plan, compile]
-    if: ${{ !cancelled() && (needs.compile.result == 'success' || inputs.force_link == true) }}
+    needs: [plan, kit, compile]
+    # force_link only skips the "all shards compiled" requirement; without a kit there is nothing to link with
+    if: ${{ !cancelled() && needs.kit.result == 'success' && (needs.compile.result == 'success' || inputs.force_link == true) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 345
     strategy:
@@ -341,8 +342,10 @@ jobs:
             echo; echo "### ninja errors"
             mapfile -t logs < <(find all-logs -name 'ninja-*.log' | sort)
             if [ "${#logs[@]}" -gt 0 ]; then python3 scripts/summarize.py "${logs[@]}"; else echo "(no ninja logs)"; fi
-            echo; echo "### configure / kit problems"
-            for f in $(find all-logs -name 'configure*.log' -o -name 'logs-kit.txt' | sort); do echo "-- $f"; grep -nE "error|Error|ERROR|failed|FAILED" "$f" | head -8; done
+            echo; echo "### kit / configure problems (error lines + last lines of each log)"
+            while IFS= read -r f; do
+              echo "-- $f"; grep -nE "rc=[1-9]|^E:|denied|[Ee]rror|ERROR|FAILED|not found|No such file|missing" "$f" | head -12; echo "   ...last lines:"; tail -6 "$f"
+            done < <(find all-logs \( -name 'configure*.log' -o -name 'logs-kit.txt' -o -name 'preflight-resolve.log' \) | sort)
           } | tee digest.md >> "$GITHUB_STEP_SUMMARY"
           cat digest.md
       - uses: actions/upload-artifact@v4

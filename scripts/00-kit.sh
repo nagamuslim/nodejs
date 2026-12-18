@@ -14,6 +14,16 @@ run git -C kit checkout -q "$DISTRO_SHA"
 test "$(git -C kit rev-parse HEAD)" = "$DISTRO_SHA"
 for p in patches/distro/*.patch; do run git -C kit apply "$NW/$p"; done
 chmod +x kit/bin/* kit/*.sh kit/tools/* 2>/dev/null || true
+# rebuild-sysroot.sh runs `apt-get install` itself, which fails on hosted runners (non-root user; found in the first CI run).
+# The same packages were installed above through sudo, so replace that line by a check that they are present.
+python3 - kit/rebuild-sysroot.sh <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "apt-get install -y -qq rsync flex bison bc >/dev/null"
+new = 'for t in rsync flex bison bc; do command -v "$t" >/dev/null || { echo "missing build tool: $t" >&2; exit 1; }; done'
+assert old in s, "apt line not found in rebuild-sysroot.sh (distro commit changed?)"
+open(p, "w").write(s.replace(old, new))
+PY
 endgrp
 grp "apk-tools $APK_TOOLS_TAG"
 run $R git clone --quiet --depth 1 --branch "$APK_TOOLS_TAG" https://github.com/alpinelinux/apk-tools apk-tools
