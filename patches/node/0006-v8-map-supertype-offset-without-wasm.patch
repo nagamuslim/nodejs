@@ -1,0 +1,17 @@
+--- a/deps/v8/src/objects/map.h	2026-12-19 09:55:53.061931130 +0000
++++ b/deps/v8/src/objects/map.h	2026-12-19 09:55:53.070834654 +0000
+@@ -733,11 +733,13 @@
+   // [dependent code]: list of optimized codes that weakly embed this map.
+   DECL_ACCESSORS(dependent_code, Tagged<DependentCode>)
++  // The offset is defined unconditionally: the torque-generated debug-support.cc references
++  // Map::kImmediateSupertypeOffset even when WebAssembly is disabled (V8 14.6 bug; we build with it off).
++  static constexpr int kImmediateSupertypeOffset = kDependentCodeOffset;
+ #if V8_ENABLE_WEBASSEMBLY
+   // [immediate_supertype_map]: overlaid onto the "dependent_code" field,
+   // Wasm maps with custom descriptors store their immediate supertype map
+   // (i.e. the canonical RTT for their static type) here, for fast access
+   // from type checks in generated code.
+   DECL_ACCESSORS(immediate_supertype_map, Tagged<Map>)
+-  static constexpr int kImmediateSupertypeOffset = kDependentCodeOffset;
+ #endif  // V8_ENABLE_WEBASSEMBLY
+   // [prototype_validity_cell]: Cell containing the validity bit for prototype

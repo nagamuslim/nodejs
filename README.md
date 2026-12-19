@@ -60,9 +60,28 @@ Raw logs: artifacts `logs-*` (full `ninja -v` logs, `.ninja_log`, configure logs
 - `force_link=true` made `link` run after a failed `kit` and fail on "Artifact not found: kit". `link` now also requires `kit` to have succeeded.
 - The digest's "kit problems" section did not match "Permission denied"; it now shows error lines plus the last lines of each log.
 
+## CI run 3 (arm, first run that got past `kit`): what it showed
+Measured on GitHub (4 vCPU): `kit` OK, `preflight` OK, `gen` compiled 1204/1206 steps in 26 min. With `compile` skipped (gen failed) and `force_link`
+on, `link` built the rest cold: **phase 1 hit its 108 min budget at 2869/3897 steps (status `timeout`, cache saved), phase 2 resumed and did the
+remaining 1033 steps in 34 min** - so the time-box/cache-resume path works on real runners, and a cold full build on one runner is ~2.4 h
+(sharding is what brings that down; untested). The whole graph then had exactly **6 failing targets, 4 causes**, all fixed and re-verified by
+compiling those exact objects (host and target variants):
+
+| failing target | cause | fix |
+|---|---|---|
+| host `json-stringifier`, `string-hasher` (+2 repeats) | `g++ -m32` has no SSE, Highway only gets its 1-lane scalar target ("Too many lanes") | host `-DHWY_COMPILE_ONLY_EMU128 -DHWY_BROKEN_EMU128=0` (not `-msse2`: `string-hasher.cc` then uses a 64-bit-only intrinsic) |
+| `debug-support.cc` (host+target) | V8 14.6 references `Map::kImmediateSupertypeOffset`, which only exists with WebAssembly on | patch 0006 defines the constant unconditionally |
+| `maglev-ir.cc` | Maglev compiled even in lite mode; `intptr_t` is `long` on wasm32 so `Move(reg, intptr_t)` is ambiguous | `--v8-disable-maglev` |
+| `ffi/jit_memory.cc` | `__builtin___clear_cache` unsupported on wasm; Node FFI needs executable memory anyway | `--without-ffi` |
+
+Also fixed: `report` crashed in the digest step (a `grep` with no match under `-e -o pipefail`), `guest-test` aborted silently on the first failing
+`wasm-test` (same `set -e` cause; it now prints the log), `summarize.py` mislabelled targets for newer ninja (`FAILED: [code=1] path`), and the
+riscv32 probe left `V8_TARGET_ARCH_RISCV64` / `__riscv_xlen=64` in place (now retargeted; it still may fail further down). The preflight list now
+includes the objects that failed here, so the gate would have caught them.
+
 ## NOT verified (the CI run is the experiment)
 - Anything that needs the whole graph on GitHub: cache restore/save semantics, artifact merging, matrix output wiring, `gh cache list/delete` flags (best-effort, `|| true`), the auto-resume dispatch.
-- The full build: ~3900 cold steps. Measured single-core pace was ~4-8 s per V8 step (so ~4-8 core-hours); with 8 shards x 4 vCPU I would *guess* 15-45 min per shard if it scales, but host `mksnapshot`, compiling the multi-MB `embedded.cc`/`snapshot.cc`, and the final wasm link are unmeasured.
+- The full build: measured ~2.4 h cold on one 4-vCPU runner (CI run 3). Whether 8 shards bring that to well under an hour is untested; host `mksnapshot`, compiling the multi-MB `embedded.cc`/`snapshot.cc`, and the final wasm link have not been reached yet.
 - Patch 0005 (builtins as C arrays) only compile-checked for the 32-bit host; whether the generated blobs load is unknown. Patch 0004 (cppgc stack scan) is unsound where cppgc relies on conservative scanning.
 - Whether the linked `node` starts in the guest at all (memory ceiling `WASM_MAX_MEMORY=1.5 GiB`, thread stacks, uv_spawn via posix_spawn at runtime). Lite mode means no `WebAssembly` global (undici `fetch`), and `--without-ssl/intl/inspector` so no HTTPS/crypto for npm yet.
 - Runner size: free public repos get 4 vCPU / 16 GB; a private repo gets 2 vCPU: raise `shards`. Artifacts of ccache are kept 1 day; the 10 GB cache cap is shared with everything else in the repo.

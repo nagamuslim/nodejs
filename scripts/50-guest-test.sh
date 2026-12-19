@@ -8,9 +8,9 @@ if [ ! -d "$WEB" ]; then run "$NW/scripts/retry.sh" 4 20 git clone --quiet "$WEB
 mkdir -p logs/guest; : > logs/guest/summary.txt; bad=0
 gt() { # gt <name> <wasm-test args...>
   local name=$1; shift; local lf="logs/guest/$name.log"; grp "guest test: $name"
-  timeout 1750 wasm-test --web "$WEB" --cpus 2 --timeout 1600 "$@" > "$lf" 2>&1; local rc=$?
+  local rc=0; timeout 1750 wasm-test --web "$WEB" --cpus 2 --timeout 1600 "$@" > "$lf" 2>&1 || rc=$?   # lib.sh has set -e: capture rc, do not abort
   local badexit; badexit=$(grep -cE -- '^--- exit [1-9]' "$lf" || true)
-  tail -40 "$lf"; local v=PASS; { [ "$rc" != 0 ] || [ "$badexit" != 0 ] || grep -q "wasm-test:.*failed" "$lf"; } && { v=FAIL; bad=$((bad+1)); }
+  [ -s "$lf" ] || echo "(wasm-test wrote no output; rc=$rc)"; tail -60 "$lf"; local v=PASS; { [ "$rc" != 0 ] || [ "$badexit" != 0 ] || grep -q "wasm-test:.*failed" "$lf"; } && { v=FAIL; bad=$((bad+1)); }
   echo "$v  $name  (rc=$rc, nonzero-guest-exits=$badexit)" | tee -a logs/guest/summary.txt; endgrp
 }
 if [ -n "${NODE_BIN:-}" ] && [ -f "$NODE_BIN" ]; then

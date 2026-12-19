@@ -14,7 +14,7 @@ def parse(path):
         for line in fh:
             if line.startswith("FAILED:"):
                 if cur: fails.append(cur)
-                cur = {"target": line[7:].strip().split(" ")[0], "errs": [], "cmd": ""}
+                cur = {"target": re.sub(r"^\[code=\d+\]\s*", "", line[7:].strip()).split(" ")[0], "errs": [], "cmd": ""}   # newer ninja: "FAILED: [code=1] path"
                 continue
             m = PROG.match(line)
             if m:

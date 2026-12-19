@@ -330,6 +330,7 @@ jobs:
         with: { pattern: "logs-*", path: all-logs }
       - name: FAILURE DIGEST  (copy this block back)
         run: |
+          set +e   # a grep that finds nothing must not abort the digest (first version died here under -e -o pipefail)
           {
             echo "## nodejs-wasm digest (generation ${{ inputs.generation || 0 }})"
             echo "| job | result |"; echo "|---|---|"
